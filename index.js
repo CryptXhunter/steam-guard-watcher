@@ -136,21 +136,24 @@ async function processEmail(client, uid) {
   }
 }
 
-async function startWatcher() {
-  if (!GMAIL_USER || !GMAIL_PASSWORD) {
-    console.error('❌ Set GMAIL_USER and GMAIL_PASSWORD environment variables')
-    process.exit(1)
-  }
-
-  const client = new ImapFlow({
+function createClient() {
+  return new ImapFlow({
     host: 'imap.gmail.com',
     port: 993,
     secure: true,
     auth: { user: GMAIL_USER, pass: GMAIL_PASSWORD },
     logger: false,
   })
+}
+
+async function startWatcher() {
+  if (!GMAIL_USER || !GMAIL_PASSWORD) {
+    console.error('❌ Set GMAIL_USER and GMAIL_PASSWORD environment variables')
+    process.exit(1)
+  }
 
   async function connect() {
+    const client = createClient()
     try {
       await client.connect()
       console.log(`📧 IMAP connected as ${GMAIL_USER}`)
