@@ -1,0 +1,14 @@
+{
+  "name": "steam-guard-watcher",
+  "version": "1.0.0",
+  "description": "Watches Gmail for Steam Guard codes and writes to Firestore",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "imapflow": "^1.0.0",
+    "firebase-admin": "^12.0.0",
+    "mailparser": "^3.7.0"
+  }
+}
