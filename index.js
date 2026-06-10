@@ -1,7 +1,7 @@
 /**
  * Steam Guard Watcher — runs on Render (free tier)
  * Watches Gmail via IMAP IDLE, extracts Steam Guard codes, writes to Firestore.
- * Includes a tiny HTTP server so Render keeps the process alive.
+ * Steam accounts are loaded dynamically from Firestore — no env var config needed.
  */
 
 const { ImapFlow } = require('imapflow')
@@ -14,25 +14,8 @@ const GMAIL_USER     = process.env.GMAIL_USER       // your Gmail address
 const GMAIL_PASSWORD = process.env.GMAIL_PASSWORD   // Google App Password (16 chars)
 
 const FIREBASE_PROJECT_ID   = process.env.FIREBASE_PROJECT_ID   || 'l3eblgame'
-const FIREBASE_CLIENT_EMAIL = process.env.FIREBASE_CLIENT_EMAIL || 'firebase-adminsdk-fbsvc@l3eblgame.iam.gserviceaccount.com'
+const FIREBASE_CLIENT_EMAIL = process.env.FIREBASE_CLIENT_EMAIL
 const FIREBASE_PRIVATE_KEY  = (process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n')
-
-// Map: Steam username → Gmail address that receives its Guard codes
-// Format: "steamUsername=email@gmail.com,steamUsername2=email2@gmail.com"
-// Or just set STEAM_USERNAMES as comma-separated usernames if all share one Gmail
-const STEAM_ACCOUNTS = parseAccountsEnv(process.env.STEAM_ACCOUNTS || '')
-
-function parseAccountsEnv(raw) {
-  // Expected format: "username1=email1@gmail.com,username2=email2@gmail.com"
-  // Simple format:   "username1,username2"  (all map to GMAIL_USER)
-  const map = {}
-  if (!raw) return map
-  raw.split(',').forEach(entry => {
-    const [username, email] = entry.split('=')
-    if (username) map[username.trim()] = (email || GMAIL_USER || '').trim()
-  })
-  return map
-}
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Init Firebase Admin
@@ -45,6 +28,22 @@ admin.initializeApp({
 })
 const db = admin.firestore()
 
+// In-memory list of known Steam usernames — refreshed from Firestore every 5 min
+let knownUsernames = new Set()
+
+async function refreshSteamAccounts() {
+  try {
+    const snap = await db.collection('steamAccounts').get()
+    const usernames = snap.docs
+      .map(d => d.data().steamUsername)
+      .filter(Boolean)
+    knownUsernames = new Set(usernames)
+    console.log(`🔄 Steam accounts loaded from Firestore: [${[...knownUsernames].join(', ')}]`)
+  } catch (err) {
+    console.error('Failed to load Steam accounts from Firestore:', err.message)
+  }
+}
+
 // ─── Health check HTTP server (keeps Render web service alive) ───────────────
 const PORT = process.env.PORT || 3000
 let lastEmailAt = null
@@ -54,6 +53,7 @@ http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({
     status: 'running',
+    accounts: [...knownUsernames],
     lastEmailAt,
     codesWritten,
     uptime: Math.floor(process.uptime()) + 's',
@@ -65,20 +65,26 @@ http.createServer((req, res) => {
 
 function extractCode(text) {
   if (!text) return null
-  // Standalone 5-char code on its own line (most reliable for Steam Guard)
   const lineMatch = text.match(/^\s*([A-Z0-9]{5})\s*$/m)
   if (lineMatch) return lineMatch[1]
-  // "code is XXXXX" or "code: XXXXX"
   const labelMatch = text.match(/code[:\s]+([A-Z0-9]{5})\b/i)
   if (labelMatch) return labelMatch[1]
-  // Any 5-char uppercase alphanumeric
   const genericMatch = text.match(/\b([A-Z0-9]{5})\b/)
   if (genericMatch) return genericMatch[1]
   return null
 }
 
-function extractUsername(text, toAddress) {
+function extractUsername(text) {
   if (!text) return null
+
+  // 1. Try to find a known Steam username mentioned in the email body
+  for (const username of knownUsernames) {
+    // Case-insensitive match of the username anywhere in the body
+    const regex = new RegExp(`\\b${username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+    if (regex.test(text)) return username
+  }
+
+  // 2. Try generic patterns (Steam emails often say "Hello, <username>")
   const patterns = [
     /Steam account[:\s]+(\S+)/i,
     /account name[:\s]+(\S+)/i,
@@ -86,15 +92,16 @@ function extractUsername(text, toAddress) {
   ]
   for (const p of patterns) {
     const m = text.match(p)
-    if (m && m[1].length > 2) return m[1].replace(/[,.]$/, '')
+    if (m && m[1].length > 2) {
+      const candidate = m[1].replace(/[,.]$/, '')
+      // Only return if it matches a known account
+      if (knownUsernames.has(candidate)) return candidate
+    }
   }
-  // Fall back to STEAM_ACCOUNTS config
-  for (const [username, email] of Object.entries(STEAM_ACCOUNTS)) {
-    if (toAddress?.toLowerCase().includes(email.toLowerCase())) return username
-  }
-  // If only one account configured, use it
-  const keys = Object.keys(STEAM_ACCOUNTS)
-  if (keys.length === 1) return keys[0]
+
+  // 3. If only one account is configured, use it
+  if (knownUsernames.size === 1) return [...knownUsernames][0]
+
   return null
 }
 
@@ -107,7 +114,6 @@ async function processEmail(client, uid) {
     if (!from.toLowerCase().includes('steampowered.com')) return
 
     const body = parsed.text ?? ''
-    const toAddress = parsed.to?.text ?? ''
     const code = extractCode(body)
     if (!code) {
       console.log('⚠  Steam email found but no code extracted')
@@ -115,10 +121,10 @@ async function processEmail(client, uid) {
       return
     }
 
-    const username = extractUsername(body, toAddress)
+    const username = extractUsername(body)
     if (!username) {
       console.log(`⚠  Code found (${code}) but could not determine Steam username`)
-      console.log('   Set STEAM_ACCOUNTS env var: "username=email@gmail.com"')
+      console.log(`   Known accounts: [${[...knownUsernames].join(', ')}]`)
       return
     }
 
@@ -151,6 +157,10 @@ async function startWatcher() {
     console.error('❌ Set GMAIL_USER and GMAIL_PASSWORD environment variables')
     process.exit(1)
   }
+
+  // Load accounts from Firestore, then refresh every 5 minutes
+  await refreshSteamAccounts()
+  setInterval(refreshSteamAccounts, 5 * 60 * 1000)
 
   async function connect() {
     const client = createClient()
