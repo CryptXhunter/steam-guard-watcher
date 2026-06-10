@@ -28,17 +28,20 @@ admin.initializeApp({
 })
 const db = admin.firestore()
 
-// In-memory list of known Steam usernames — refreshed from Firestore every 5 min
+// In-memory list of known Steam usernames that use email 2FA (no shared_secret)
+// Accounts with shared_secret use TOTP — watcher skips them
 let knownUsernames = new Set()
 
 async function refreshSteamAccounts() {
   try {
     const snap = await db.collection('steamAccounts').get()
-    const usernames = snap.docs
+    const emailAccounts = snap.docs
+      .filter(d => !d.data().shared_secret) // skip TOTP accounts
       .map(d => d.data().steamUsername)
       .filter(Boolean)
-    knownUsernames = new Set(usernames)
-    console.log(`🔄 Steam accounts loaded from Firestore: [${[...knownUsernames].join(', ')}]`)
+    knownUsernames = new Set(emailAccounts)
+    const totpCount = snap.docs.filter(d => d.data().shared_secret).length
+    console.log(`🔄 Accounts loaded — email: [${[...knownUsernames].join(', ')}] | totp (skipped): ${totpCount}`)
   } catch (err) {
     console.error('Failed to load Steam accounts from Firestore:', err.message)
   }
